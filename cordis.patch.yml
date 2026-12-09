@@ -1,0 +1,4 @@
+# dsh-dialogue-search bundle patch.
+- insert:
+    - id: dialogue-search
+      name: dsh-dialogue-search
