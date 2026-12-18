@@ -1,6 +1,6 @@
 {
   "name": "dsh-dialogue-search",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "DSH 左侧 HaloFlux 对话净搜：只检索真实用户与 AI 消息，支持中文全文搜索、动态 HUD、高亮与净对话预览。",
   "type": "module",
   "main": "lib/index.js",

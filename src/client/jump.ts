@@ -28,7 +28,7 @@ export interface JumpSessionsLike {
   /** 切换到目标会话；可返回 Promise（uiWorkspace.openSession 是异步的，失败须被 await 接住）。 */
   open?: (id: string) => unknown
   /** 打开健康的目录子代理（父地址必填；引擎拒绝直接 open 子会话）。 */
-  openSubagent?: (address: { parentSessionId: string; childSessionId: string; mode: 'one-shot' | 'continuable' }) => void
+  openSubagent?: (address: { parentSessionId: string; childSessionId: string; mode: 'one-shot' | 'continuable' | 'unknown' }) => void
   /** 拉取某父会话的直接子代理目录（写入 sessions.list.subagentsByParent）。 */
   refreshSubagents?: (parentSessionId: string) => Promise<void>
   /** 刷新 Host 权威会话列表（判定子会话前补拉一次，防快照缺行）。 */
@@ -45,9 +45,28 @@ export interface JumpSessionsLike {
 }
 
 export interface WorkspaceLike {
-  /** 侧栏点击会话行走的就是它（WorkspaceBrowser → uiWorkspace.openSession）。 */
-  openSession?: (id: string) => unknown
+  /** 侧栏点击会话行走的就是它（WorkspaceBrowser → uiWorkspace.openSession）；DSH 0.3+ 也接受 SubagentAddress。 */
+  openSession?: (target: string | { parentSessionId: string; childSessionId: string; mode: 'one-shot' | 'continuable' | 'unknown' }) => unknown
 }
+
+/** 子代理/直连会话的 id 在 0.3.0 前后可能是裸 uuid 或 `session-<uuid>`，按快照解析出引擎里的真实 key。 */
+export function resolveEngineSessionId(sessions: JumpSessionsLike, id: string): string {
+  const snapshot = sessions?.list?.getSnapshot?.() ?? {}
+  const byId = snapshot.byId ?? {}
+  const variants = [id]
+  if (id.startsWith('session-')) variants.push(id.slice('session-'.length))
+  else variants.push(`session-${id}`)
+  for (const candidate of variants) {
+    if (byId[candidate] !== undefined) return candidate
+  }
+  for (const catalog of Object.values(snapshot.subagentsByParent ?? {})) {
+    for (const item of catalog?.entries ?? []) {
+      if (item?.id !== undefined && variants.includes(item.id)) return item.id
+    }
+  }
+  return id
+}
+
 /**
  * DSH 的 `sessions` 服务是底层会话管理器：没有 open()，快照里也没有 current。
  * 实际切换会话走 `uiWorkspace.openSession(id)`（与侧栏点击同一路径，会同时让位原生面板）；
@@ -66,7 +85,13 @@ export function jumpSessionsOf(
       if (typeof sessions?.open === 'function') return sessions.open(id)
       return undefined
     },
-    openSubagent: (address) => getSessions()?.openSubagent?.(address),
+    openSubagent: (address) => {
+      const sessions = getSessions()
+      if (typeof sessions?.openSubagent === 'function') { sessions.openSubagent(address); return }
+      // DSH 0.3+ 去掉了 sessions.openSubagent；uiWorkspace.openSession 直接接受 SubagentAddress
+      const workspace = getWorkspace()
+      if (typeof workspace?.openSession === 'function') workspace.openSession(address)
+    },
     refreshSubagents: (parentSessionId) => getSessions()?.refreshSubagents?.(parentSessionId) ?? Promise.resolve(),
     refresh: () => getSessions()?.refresh?.() ?? Promise.resolve(),
     list: {
@@ -281,8 +306,10 @@ function rowSettled(row: HTMLElement): Promise<boolean> {
  * 官方 ui-subagent 同款。目录拉不到 / 条目不健康 → 静默放弃（不赌，防 loud-fail）。
  * @returns 'switched' 已发出切换 | 'unknown' 会话不在引擎列表（刷新后仍缺）| 'unsupported' 无对应 API
  */
-async function switchSession(sessions: JumpSessionsLike, request: JumpRequest): Promise<'switched' | 'unknown' | 'unsupported'> {
+async function switchSession(sessions: JumpSessionsLike, request: JumpRequest): Promise<{ status: 'switched' | 'unknown' | 'unsupported'; sessionId: string }> {
   const { sessionId } = request
+  // 0.3.0 起引擎 SessionId 是 `session-<uuid>`；旧索引里可能是裸 uuid。统一解析成列表里的真实 id。
+  let targetId = resolveEngineSessionId(sessions, sessionId)
   const snapshot = (): { byId?: Record<string, { origin?: string; parentId?: string }>; subagentsByParent?: Record<string, { state?: string; entries?: Array<{ kind?: string; id?: string; mode?: string }> }> } =>
     sessions.list?.getSnapshot?.() ?? {}
   const parentOf = (id: string): string | undefined => {
@@ -298,30 +325,32 @@ async function switchSession(sessions: JumpSessionsLike, request: JumpRequest): 
     return undefined
   }
   const requestParent = request.child === true && request.parentSessionId != null && request.parentSessionId !== ''
-    ? request.parentSessionId
+    ? resolveEngineSessionId(sessions, request.parentSessionId)
     : undefined
 
   // 列表未含该 id（或快照 phase 还在 pending）→ 先 refresh 再等它出现
-  const known = (): boolean => snapshot().byId?.[sessionId] !== undefined || parentOf(sessionId) !== undefined || requestParent !== undefined
+  const known = (): boolean => snapshot().byId?.[targetId] !== undefined || parentOf(targetId) !== undefined || requestParent !== undefined
   if (!known() && typeof sessions.refresh === 'function') {
     try { await sessions.refresh() } catch { /* refresh 失败 → 继续走 known 判定 */ }
+    targetId = resolveEngineSessionId(sessions, sessionId)
     if (!known()) await waitFor(known, 4000)
+    targetId = resolveEngineSessionId(sessions, sessionId)
   }
-  const parentSessionId = parentOf(sessionId) ?? requestParent
+  const parentSessionId = parentOf(targetId) ?? requestParent
 
   if (parentSessionId === undefined) {
     // 引擎列表里确认没有（刷新+等待后仍缺）→ 不赌 open（引擎会 loud-throw）
-    if (!known() && sessions.list?.getSnapshot?.()?.byId?.[sessionId] === undefined) return 'unknown'
-    if (typeof sessions.open !== 'function') return 'unsupported'
+    if (!known() && sessions.list?.getSnapshot?.()?.byId?.[targetId] === undefined) return { status: 'unknown', sessionId: targetId }
+    if (typeof sessions.open !== 'function') return { status: 'unsupported', sessionId: targetId }
     // open 可能是异步的：必须 await，否则切换失败会变成 unhandled rejection 且面板误以为成功
-    await sessions.open(sessionId)
-    return 'switched'
+    await sessions.open(targetId)
+    return { status: 'switched', sessionId: targetId }
   }
-  if (typeof sessions.openSubagent !== 'function') return 'unsupported'
+  if (typeof sessions.openSubagent !== 'function') return { status: 'unsupported', sessionId: targetId }
   const readEntry = (): { mode: string } | undefined => {
     const catalog = snapshot().subagentsByParent?.[parentSessionId]
     const entry = (catalog?.entries ?? []).find(
-      (item) => item?.kind === 'child' && item?.id === sessionId && (item?.mode === 'one-shot' || item?.mode === 'continuable'),
+      (item) => item?.kind === 'child' && item?.id === targetId && (item?.mode === 'one-shot' || item?.mode === 'continuable'),
     )
     return entry !== undefined ? { mode: entry.mode as 'one-shot' | 'continuable' } : undefined
   }
@@ -329,13 +358,22 @@ async function switchSession(sessions: JumpSessionsLike, request: JumpRequest): 
   // 快照里已有目录 → 直接用；否则拉一次目录再等快照投影更新
   let entry = readEntry()
   if (entry === undefined && typeof sessions.refreshSubagents === 'function') {
-    try { await sessions.refreshSubagents(parentSessionId) } catch { return 'unknown' }
+    try { await sessions.refreshSubagents(parentSessionId) } catch { return { status: 'unknown', sessionId: targetId } }
     const resolved = await waitFor(() => readEntry() !== undefined, 3000)
     entry = resolved ? readEntry() : undefined
   }
-  if (entry === undefined) return 'unknown'
-  sessions.openSubagent({ parentSessionId, childSessionId: sessionId, mode: entry.mode as 'one-shot' | 'continuable' })
-  return 'switched'
+  if (entry === undefined) {
+    // 0.3+ 的 uiWorkspace.openSession 接受 durable 地址且允许 mode:'unknown'（由引擎读历史时解析）；
+    // 旧版 sessions.openSubagent 没有目录条目时仍保守放弃。
+    try {
+      sessions.openSubagent({ parentSessionId, childSessionId: targetId, mode: 'unknown' })
+      return { status: 'switched', sessionId: targetId }
+    } catch {
+      return { status: 'unknown', sessionId: targetId }
+    }
+  }
+  sessions.openSubagent({ parentSessionId, childSessionId: targetId, mode: entry.mode as 'one-shot' | 'continuable' })
+  return { status: 'switched', sessionId: targetId }
 }
 
 /**
@@ -356,17 +394,19 @@ export async function jumpToSession(
     return 'failed'
   }
   const currentOf = (): string | undefined => sessions?.list?.getSnapshot?.()?.current
-  const wasOnSession = currentOf() === sessionId
+  // 先按 id 形态解析出引擎里的目标（bare uuid ↔ session-<uuid>），再用它比较/等待当前会话
+  const resolvedId = resolveEngineSessionId(sessions, sessionId)
+  const wasOnSession = currentOf() === resolvedId
 
-  let switched: 'switched' | 'unknown' | 'unsupported'
+  let switched: { status: 'switched' | 'unknown' | 'unsupported'; sessionId: string }
   try {
     switched = await switchSession(sessions, request)
   } catch (error) {
     // 引擎仍有未知 loud-fail（契约变化）：接住并可见提示，不让 unhandled rejection 静默飞
     return notice(messages.openFailed + (error instanceof Error ? error.message : String(error)))
   }
-  if (switched === 'unknown') return notice(messages.notInList)
-  if (switched === 'unsupported') return notice(messages.unsupported ?? DEFAULT_MESSAGES.unsupported ?? '')
+  if (switched.status === 'unknown') return notice(messages.notInList)
+  if (switched.status === 'unsupported') return notice(messages.unsupported ?? DEFAULT_MESSAGES.unsupported ?? '')
   // 切换请求已被引擎接受（或已是目标会话）→ 现在才关面板
   options.onClose?.()
 
@@ -376,7 +416,10 @@ export async function jumpToSession(
 
   // 等待目标会话成为当前会话（sessions 服务同步更新；已是目标会话则跳过）
   if (!wasOnSession) {
-    const selected = await waitFor(() => currentOf() === sessionId, POLL_DEADLINE_MS)
+    const selected = await waitFor(() => {
+      const current = currentOf()
+      return current === switched.sessionId || current === resolvedId || current === sessionId
+    }, POLL_DEADLINE_MS)
     if (!selected) return 'opened'
   }
 

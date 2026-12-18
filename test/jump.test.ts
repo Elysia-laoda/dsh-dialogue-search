@@ -5,7 +5,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { probeFromSnippet, railMarkForTurn, jumpToSession, jumpSessionsOf } from '../src/client/jump.js'
+import { probeFromSnippet, railMarkForTurn, jumpToSession, jumpSessionsOf, resolveEngineSessionId } from '../src/client/jump.js'
 
 // ── probeFromSnippet ────────────────────────────────────────
 
@@ -202,4 +202,45 @@ test('jumpSessionsOf: falls back to sessions.open when uiWorkspace is missing', 
   const adapter = jumpSessionsOf(() => ({ open: (id: string) => { opened.push(id) } }) as never, () => undefined)
   await adapter.open!('x')
   assert.deepEqual(opened, ['x'])
+})
+
+// ── 0.3.0 回归：SessionId 是 `session-<uuid>`，旧索引里可能是裸 uuid ─────────
+
+test('resolveEngineSessionId: maps a bare index id to the prefixed engine id', () => {
+  const sessions = {
+    list: { getSnapshot: () => ({ byId: { 'session-7e433d6c-f7ef': {}, 'session-aaa': {} } }) },
+  }
+  assert.equal(resolveEngineSessionId(sessions as never, '7e433d6c-f7ef'), 'session-7e433d6c-f7ef')
+  assert.equal(resolveEngineSessionId(sessions as never, 'session-7e433d6c-f7ef'), 'session-7e433d6c-f7ef')
+})
+
+test('jumpToSession: opens the prefixed engine id when the request uses a bare uuid', async () => {
+  const { sessions, calls } = makeSessions({ byId: { 'session-7e433d6c-f7ef': {} } })
+  let closed = false
+  const result = await jumpToSession(sessions as never, {
+    sessionId: '7e433d6c-f7ef',
+    target: { seq: 1, turn: null },
+  }, { onClose: () => { closed = true } })
+  assert.equal(result, 'opened')
+  assert.deepEqual(calls, ['open:session-7e433d6c-f7ef'])
+  assert.equal(closed, true)
+})
+
+test('jumpToSession: opens the bare engine id when the request is prefixed', async () => {
+  const { sessions, calls } = makeSessions({ byId: { '7e433d6c-f7ef': {} } })
+  const result = await jumpToSession(sessions as never, {
+    sessionId: 'session-7e433d6c-f7ef',
+    target: { seq: 1, turn: null },
+  })
+  assert.equal(result, 'opened')
+  assert.deepEqual(calls, ['open:7e433d6c-f7ef'])
+})
+
+test('jumpSessionsOf: opens a subagent address through uiWorkspace.openSession when sessions.openSubagent is gone', async () => {
+  const opened: unknown[] = []
+  const sessions = { list: { getSnapshot: () => ({ byId: {} }) } }
+  const adapter = jumpSessionsOf(() => sessions as never, () => ({ openSession: (target: unknown) => { opened.push(target) } }))
+  const address = { parentSessionId: 'session-parent', childSessionId: 'session-child', mode: 'unknown' as const }
+  adapter.openSubagent!(address)
+  assert.deepEqual(opened, [address])
 })
